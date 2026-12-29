@@ -22,9 +22,10 @@ Reopening the app or reloading also retries pending changes for the current acco
 The pile can be narrowed to a category or a single feed from the title dropdown; "Fresh articles" maps to
 tt-rss' virtual Fresh feed. The chosen source is remembered.
 
-Choose **Starred articles** from the title dropdown to review all stars from tt-rss, including articles
-you’ve already read. **Read** and **Keep** both advance the pile, mark unread items read and preserve
-the star. **Reload** starts the review again.
+Tap the **Starred** tab beside **Triage** to browse saved articles from tt-rss, including read items.
+Tap a row to read the full feed text or **Open original article** to visit the publisher.
+Choose **Remove** and confirm to unstar the article on all devices without changing its read status.
+Switching back to **Triage** keeps your current card and Undo history.
 
 Tap **Unsubscribe** above a card and confirm the feed name to unsubscribe in tt-rss on all devices.
 This action has no Undo. If you were viewing just that feed, the app switches to All articles.
@@ -73,6 +74,7 @@ app/src/main/java/app/ttriage/
 ├── ui/
 │   ├── AppViewModel.kt          Queue, paging, decisions, undo, serialized server writes
 │   ├── TriageScreen.kt          Card pile screen with action buttons and status line
+│   ├── StarredScreen.kt         Starred article list, reader and removal
 │   ├── SwipeCard.kt             Swipe gesture handling, card stack and card rendering
 │   ├── FeedPicker.kt            Bottom sheet to pick category/feed
 │   ├── SettingsScreen.kt        Server + behaviour settings

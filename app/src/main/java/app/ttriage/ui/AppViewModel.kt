@@ -29,7 +29,24 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-enum class Screen { Loading, Settings, Triage }
+enum class Screen { Loading, Settings, Triage, Starred }
+
+data class StarredState(
+    val articles: List<Article> = emptyList(),
+    val loading: Boolean = false,
+    val exhausted: Boolean = false,
+    val error: String? = null,
+    val removing: Boolean = false,
+) {
+    fun appendPage(page: List<Article>, limit: Int): StarredState {
+        val merged = (articles + page).distinctBy { it.id }
+        return copy(
+            articles = merged,
+            loading = false,
+            exhausted = page.size < limit || merged.size == articles.size,
+        )
+    }
+}
 
 /** What a swipe does to an article. */
 enum class Decision {
@@ -46,6 +63,7 @@ data class UiState(
     val screen: Screen = Screen.Loading,
     val prefs: Prefs = Prefs(),
     val source: Source = Source.All,
+    val starred: StarredState = StarredState(),
     /** Unprocessed articles; the first element is the card on top. */
     val queue: List<Article> = emptyList(),
     val loading: Boolean = false,
@@ -84,7 +102,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var api: TtRssApi? = null
     private var sourcesJob: Job? = null
-    private var starredOffset = 0
+    private var starredJob: Job? = null
     private var loadJob: Job? = null
 
     /** Ids already shown for the current source, so paging never shows a card twice. */
@@ -92,9 +110,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Extra offset added to `skip` when the server returned only already-seen items. */
     private var extraSkip = 0
 
-    private class Done(val article: Article, val decision: Decision) {
+    private class Done(var article: Article, val decision: Decision) {
         val change = decision.change(article)
-        val addedStar = decision == Decision.Star && !article.starred
+        var addedStar = decision == Decision.Star && !article.starred
     }
     private val history = ArrayDeque<Done>()
     private lateinit var sync: ArticleSync
@@ -150,7 +168,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return try {
             target.flush { token ->
                 val latest = history.lastOrNull()
-                if (target === sync && latest?.change?.token == token) {
+                if (target === sync && _state.value.screen == Screen.Triage && latest?.change?.token == token) {
                     val message = when (latest.decision) {
                         Decision.Star -> if (latest.addedStar) "Starred for later" else "Kept starred"
                         Decision.MarkRead -> "Marked as read"
@@ -215,6 +233,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun connect(server: ServerSettings, restoreSourceKey: String, preAuthed: TtRssApi? = null) {
         loadJob?.cancel()
+        starredJob?.cancel()
         val client = preAuthed ?: TtRssApi(server)
         api = client
         sync = ArticleSync(getApplication<Application>().dataStore, server, client)
@@ -229,7 +248,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         history.clear()
         _state.update {
             it.copy(
-                screen = Screen.Triage, queue = emptyList(), exhausted = false, loading = true,
+                screen = Screen.Triage, starred = StarredState(), queue = emptyList(), exhausted = false, loading = true,
                 loadError = null, processedCount = 0, starredCount = 0, canUndo = false,
             )
         }
@@ -263,7 +282,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun resolveSourceKey(key: String, cats: List<Source.Category>, feeds: List<Source.Feed>): Source {
         return when {
-            key == "starred" -> Source.Starred
             key == "fresh" -> Source.Fresh
             key.startsWith("cat:") -> cats.firstOrNull { it.id == key.removePrefix("cat:").toLongOrNull() } ?: Source.All
             key.startsWith("feed:") -> feeds.firstOrNull { it.id == key.removePrefix("feed:").toLongOrNull() } ?: Source.All
@@ -279,7 +297,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun selectSource(source: Source, persist: Boolean = true) {
         loadJob?.cancel()
         seenIds.clear()
-        starredOffset = 0
         extraSkip = 0
         history.clear()
         _state.update {
@@ -319,8 +336,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         loading = false, canUndo = history.isNotEmpty(),
                     )
                 }
-                // The server may have archived or removed stars. Rescan and skip seen IDs.
-                starredOffset = 0
                 extraSkip = 0
                 val source = _state.value.source
                 if (source is Source.Feed && source.id == article.feedId) selectSource(Source.All)
@@ -337,6 +352,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // Starred has its own pages so visiting it never clears the pile or its undo history.
+    fun showStarred() {
+        if (api == null || _state.value.unsubscribing || _state.value.starred.removing) return
+        starredJob?.cancel()
+        _state.update { it.copy(screen = Screen.Starred, starred = StarredState()) }
+        loadStarred()
+    }
+
+    fun showTriage() {
+        if (_state.value.starred.removing) return
+        starredJob?.cancel()
+        _state.update { it.copy(screen = Screen.Triage, starred = StarredState()) }
+    }
+
+    private fun updateStarred(transform: (StarredState) -> StarredState) {
+        _state.update { it.copy(starred = transform(it.starred)) }
+    }
+
+    fun loadStarred() {
+        val client = api ?: return
+        val list = _state.value.starred
+        if (_state.value.screen != Screen.Starred || list.loading || list.exhausted || list.removing) return
+        updateStarred { it.copy(loading = true, error = null) }
+        starredJob = viewModelScope.launch {
+            try {
+                if (list.articles.isEmpty()) syncBeforeFetch()
+                val page = client.getHeadlines(Source.Starred, limit = PAGE_SIZE, skip = list.articles.size)
+                updateStarred { it.appendPage(page, PAGE_SIZE) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateStarred { it.copy(loading = false, error = e.message ?: "Could not load stars") }
+            }
+        }
+    }
+
+    fun removeStar(articleId: Long) {
+        val client = api ?: return
+        val list = _state.value.starred
+        if (list.removing || list.articles.none { it.id == articleId }) return
+        // Removing a row shifts the next server offset. Discard any page still in flight.
+        starredJob?.cancel()
+        updateStarred { it.copy(loading = false, removing = true, error = null) }
+        starredJob = viewModelScope.launch {
+            try {
+                saving?.join()
+                if (!flush(sync)) throw TtRssException("Sync pending changes first.")
+                client.setStarred(listOf(articleId), false)
+                // Undoing a previous swipe must not reintroduce a deliberately removed star.
+                val previous = history.lastOrNull { it.article.id == articleId }
+                val counted = previous?.addedStar == true
+                if (previous != null) {
+                    previous.article = previous.article.copy(starred = false)
+                    previous.addedStar = false
+                }
+                _state.update { state ->
+                    state.copy(
+                        starredCount = if (counted) state.starredCount - 1 else state.starredCount,
+                        starred = state.starred.copy(
+                            articles = state.starred.articles.filterNot { it.id == articleId },
+                            removing = false,
+                        ),
+                        queue = state.queue.map { if (it.id == articleId) it.copy(starred = false) else it },
+                    )
+                }
+                _events.tryEmit(UiEvent.Toast("Removed from Starred"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateStarred { it.copy(removing = false) }
+                _events.tryEmit(UiEvent.Toast("Couldn’t remove star: ${e.message}", isError = true))
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ headlines
 
     private fun loadMore() {
@@ -346,27 +436,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         loadJob = viewModelScope.launch {
             _state.update { it.copy(loading = true, loadError = null) }
             try {
-                val starred = s.source == Source.Starred
                 // Reload and source changes must see all preceding swipes and undos.
                 if (seenIds.isEmpty()) syncBeforeFetch()
                 var fresh: List<Article> = emptyList()
                 var exhausted = false
                 var attempts = 0
-                while (fresh.isEmpty() && !exhausted && (starred || attempts < 4)) {
+                while (fresh.isEmpty() && !exhausted && attempts < 4) {
                     attempts++
-                    val skip = if (starred) starredOffset else _state.value.queue.size + extraSkip
+                    val skip = _state.value.queue.size + extraSkip
                     val page = api.getHeadlines(s.source, limit = PAGE_SIZE, skip = skip)
-                    // Read articles remain in the starred feed after review.
                     fresh = page.filter { seenIds.add(it.id) }
-                    if (starred) {
-                        if (fresh.isEmpty() && page.size == PAGE_SIZE && starredOffset >= seenIds.size) {
-                            throw TtRssException("The server repeated a page of starred articles.")
-                        }
-                        starredOffset += page.size
-                    }
                     if (fresh.isNotEmpty()) extraSkip = 0
                     if (page.size < PAGE_SIZE) exhausted = true
-                    else if (!starred && fresh.isEmpty()) extraSkip += page.size
+                    else if (fresh.isEmpty()) extraSkip += page.size
                 }
                 _state.update { it.copy(queue = it.queue + fresh, exhausted = exhausted, loading = false) }
             } catch (e: Exception) {

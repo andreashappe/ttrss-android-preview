@@ -28,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.ttriage.ui.AppViewModel
 import app.ttriage.ui.Screen
 import app.ttriage.ui.SettingsScreen
+import app.ttriage.ui.StarredScreen
 import app.ttriage.ui.TriageScreen
 import app.ttriage.ui.TriageTheme
 import app.ttriage.ui.UiEvent
@@ -93,11 +94,24 @@ fun TriageApp(viewModel: AppViewModel) {
             onCancel = viewModel::cancelSettings,
             onOpenAlsoMarksReadChange = viewModel::setOpenAlsoMarksRead,
         )
+        Screen.Starred -> StarredScreen(
+            state = state.starred,
+            snackbarHostState = snackbarHostState,
+            onTriage = viewModel::showTriage,
+            onRefresh = viewModel::showStarred,
+            onLoadMore = viewModel::loadStarred,
+            onRemove = viewModel::removeStar,
+            onOpen = { openUrl(context, it) },
+        )
         Screen.Triage -> TriageScreen(
             state = state,
             snackbarHostState = snackbarHostState,
             onDecision = { article, decision -> viewModel.decide(article.id, decision) },
             onUnsubscribe = viewModel::unsubscribe,
+            onStarred = {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                viewModel.showStarred()
+            },
             onUndo = viewModel::undo,
             onSelectSource = viewModel::selectSource,
             onReload = viewModel::reload,

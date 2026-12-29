@@ -2,6 +2,7 @@ package app.ttriage.data
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import app.ttriage.ui.Decision
+import app.ttriage.ui.StarredState
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -138,6 +139,26 @@ class TtRssApiTest {
         ArticleSync(store, account, api).flush()
         assertWrite("2", "0")
         assertEquals(0, sync.count.first())
+    }
+
+    @Test fun removeStarOnlyChangesMarkedAndChecksConfirmation() = runBlocking {
+        reply("""{"status":"OK","updated":1}""")
+        api.setStarred(listOf(42L), false)
+        assertWrite("0", "0")
+        assertEquals(2, server.requestCount) // login + unstar, no read update
+
+        reply("""{"status":"OK","updated":0}""")
+        reply("""[{"id":42,"marked":true}]""")
+        val failure = runCatching { api.setStarred(listOf(42L), false) }.exceptionOrNull()
+        assertTrue(failure is TtRssException)
+    }
+
+    @Test fun starredPagesAvoidDuplicatesAndStopAtLastPage() {
+        val first = StarredState().appendPage(listOf(article, article.copy(id = 43)), 2)
+        assertFalse(first.exhausted)
+        val next = first.appendPage(listOf(article.copy(id = 43), article.copy(id = 44)), 2)
+        assertEquals(listOf(42L, 43L, 44L), next.articles.map { it.id })
+        assertTrue(next.appendPage(emptyList(), 2).exhausted)
     }
 
     @Test fun unsubscribeRequiresRealFeedAndServerConfirmation() = runBlocking {

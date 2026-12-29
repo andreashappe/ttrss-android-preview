@@ -56,6 +56,7 @@ fun TriageScreen(
     snackbarHostState: SnackbarHostState,
     onDecision: (Article, Decision) -> Boolean,
     onUnsubscribe: (Article) -> Unit,
+    onStarred: () -> Unit,
     onUndo: () -> Unit,
     onSelectSource: (Source) -> Unit,
     onReload: () -> Unit,
@@ -125,6 +126,7 @@ fun TriageScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp),
         ) {
+            ArticleTabs(starred = false, onSwitch = onStarred)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { StatusLine(state) }
                 if (current != null && current.feedId > 0) {
@@ -168,7 +170,6 @@ fun TriageScreen(
 
             ActionRow(
                 enabled = current != null,
-                reviewing = state.source == Source.Starred,
                 onRead = { controller.request(Decision.MarkRead) },
                 onOpen = { controller.request(Decision.Open) },
                 onStar = { controller.request(Decision.Star) },
@@ -201,7 +202,7 @@ private fun StatusLine(state: UiState) {
         if (state.processedCount > 0) {
             append("  ·  ")
             append(state.processedCount)
-            append(if (state.source == Source.Starred) " reviewed" else " triaged")
+            append(" triaged")
             if (state.starredCount > 0) {
                 append(", ")
                 append(state.starredCount)
@@ -243,7 +244,6 @@ private fun EmptyPile(state: UiState, onReload: () -> Unit, onOpenPicker: () -> 
                 failed -> state.loadError.orEmpty()
                 state.processedCount > 0 ->
                     "You went through ${state.processedCount} article${if (state.processedCount == 1) "" else "s"} in “${state.source.title}”."
-                state.source == Source.Starred -> "There are no starred articles."
                 else -> "There are no unread articles in “${state.source.title}”."
             },
             style = MaterialTheme.typography.bodyLarge,
@@ -261,7 +261,6 @@ private fun EmptyPile(state: UiState, onReload: () -> Unit, onOpenPicker: () -> 
 @Composable
 private fun ActionRow(
     enabled: Boolean,
-    reviewing: Boolean,
     onRead: () -> Unit,
     onOpen: () -> Unit,
     onStar: () -> Unit,
@@ -285,11 +284,11 @@ private fun ActionRow(
             small = true,
         ) { Icon(Icons.Outlined.OpenInNew, contentDescription = "Open in browser", modifier = Modifier.size(22.dp)) }
         ActionButton(
-            label = if (reviewing) "Keep" else "Star",
+            label = "Star",
             onClick = onStar,
             enabled = enabled,
             tint = TriageColors.Star,
-        ) { Icon(Icons.Filled.Star, contentDescription = if (reviewing) "Keep starred" else "Star for later", modifier = Modifier.size(28.dp)) }
+        ) { Icon(Icons.Filled.Star, contentDescription = "Star for later", modifier = Modifier.size(28.dp)) }
     }
 }
 

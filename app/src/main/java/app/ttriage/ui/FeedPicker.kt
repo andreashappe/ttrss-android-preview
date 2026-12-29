@@ -44,7 +44,6 @@ fun FeedPickerSheet(
             item { SectionHeader("Special") }
             item { SourceRow(Source.All, current, null, onSelect) }
             item { SourceRow(Source.Fresh, current, null, onSelect) }
-            item { SourceRow(Source.Starred, current, null, onSelect) }
 
             if (loading) {
                 item {
