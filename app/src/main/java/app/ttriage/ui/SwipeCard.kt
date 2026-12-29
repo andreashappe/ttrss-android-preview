@@ -266,7 +266,7 @@ private fun SwipeableCard(
             },
         )
         SwipeStamp(
-            text = "STAR", icon = Icons.Filled.Star, color = TriageColors.Star, alpha = starAlpha,
+            text = if (article.starred) "KEEP" else "STAR", icon = Icons.Filled.Star, color = TriageColors.Star, alpha = starAlpha,
             alignment = Alignment.TopStart, rotation = -12f,
         )
         SwipeStamp(

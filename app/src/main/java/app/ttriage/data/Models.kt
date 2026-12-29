@@ -38,6 +38,11 @@ sealed class Source(val title: String) {
         override val isCat = false
     }
 
+    data object Starred : Source("Starred articles") {
+        override val feedId = -1L
+        override val isCat = false
+    }
+
     data class Category(val id: Long, val name: String, val unread: Int) : Source(name) {
         override val feedId get() = id
         override val isCat get() = true
@@ -52,6 +57,7 @@ sealed class Source(val title: String) {
     fun key(): String = when (this) {
         All -> "all"
         Fresh -> "fresh"
+        Starred -> "starred"
         is Category -> "cat:$id"
         is Feed -> "feed:$id"
     }

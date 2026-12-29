@@ -11,8 +11,23 @@ one card at a time:
 | Tap the card | Show the full text of the feed item |
 | Undo (toolbar or snackbar) | Reverts the last decision, on the server too |
 
+Every dismissed card sends a read update to tt-rss, even when the cached card already looks read.
+A right swipe also sets the star. Undo restores the previous read state and, for a right swipe,
+the previous star state. Opening with “also mark read” disabled keeps the card in place.
+
+Swipes sync in the background. The app saves pending changes on the device for each server and
+username and shows a pending count until tt-rss confirms them. Android retries when connected.
+Reopening the app or reloading also retries pending changes for the current account.
+
 The pile can be narrowed to a category or a single feed from the title dropdown; "Fresh articles" maps to
 tt-rss' virtual Fresh feed. The chosen source is remembered.
+
+Choose **Starred articles** from the title dropdown to review all stars from tt-rss, including articles
+you’ve already read. **Read** and **Keep** both advance the pile, mark unread items read and preserve
+the star. **Reload** starts the review again.
+
+Tap **Unsubscribe** above a card and confirm the feed name to unsubscribe in tt-rss on all devices.
+This action has no Undo. If you were viewing just that feed, the app switches to All articles.
 
 ## Build
 
@@ -42,7 +57,7 @@ Toolchain: Kotlin 2.0, AGP 8.7, Jetpack Compose (Material 3), min SDK 26 (Androi
    password. If your server uses a self-signed certificate, turn on *Trust self-signed certificate*.
 
 The app uses the standard JSON API (`/api/`): `login`, `getCategories`, `getFeeds`, `getHeadlines`
-(`view_mode=unread`) and `updateArticle` (field 0 = starred, field 2 = unread). Expired sessions are renewed
+(`view_mode=unread` or `all_articles` for Starred), `unsubscribeFeed` and `updateArticle` (field 0 = starred, field 2 = unread). Expired sessions are renewed
 automatically. Credentials are kept in app-private storage.
 
 ## Project layout
@@ -51,7 +66,8 @@ automatically. Credentials are kept in app-private storage.
 app/src/main/java/app/ttriage/
 ├── MainActivity.kt              Compose entry point, snackbar/undo and URL opening
 ├── data/
-│   ├── Models.kt                Article, Source (All / Fresh / Category / Feed), settings
+│   ├── Models.kt                Article, Source (All / Fresh / Starred / Category / Feed), settings
+│   ├── ArticleSync.kt          Persistent swipe queue and background retries
 │   ├── TtRssApi.kt              tt-rss JSON API client (OkHttp + kotlinx.serialization)
 │   └── PrefsRepository.kt       DataStore-backed preferences
 ├── ui/

@@ -97,6 +97,7 @@ fun TriageApp(viewModel: AppViewModel) {
             state = state,
             snackbarHostState = snackbarHostState,
             onDecision = { article, decision -> viewModel.decide(article.id, decision) },
+            onUnsubscribe = viewModel::unsubscribe,
             onUndo = viewModel::undo,
             onSelectSource = viewModel::selectSource,
             onReload = viewModel::reload,

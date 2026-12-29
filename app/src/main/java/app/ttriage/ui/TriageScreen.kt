@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,6 +55,7 @@ fun TriageScreen(
     state: UiState,
     snackbarHostState: SnackbarHostState,
     onDecision: (Article, Decision) -> Boolean,
+    onUnsubscribe: (Article) -> Unit,
     onUndo: () -> Unit,
     onSelectSource: (Source) -> Unit,
     onReload: () -> Unit,
@@ -61,6 +63,32 @@ fun TriageScreen(
 ) {
     var pickerOpen by remember { mutableStateOf(false) }
     val controller = remember { SwipeController() }
+
+    val current = state.queue.firstOrNull()
+    var confirm by remember(current) { mutableStateOf(false) }
+    if (confirm && current != null) {
+        val feed = current.feedTitle.ifBlank { "feed #${current.feedId}" }
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Unsubscribe from this feed?") },
+            text = { Text("You’ll stop receiving articles from “$feed” in tt-rss on all devices. This can’t be undone here.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = false
+                    onUnsubscribe(current)
+                }) { Text("Unsubscribe", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+    if (state.unsubscribing) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Unsubscribing…") },
+            text = { CircularProgressIndicator() },
+            confirmButton = {},
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -97,7 +125,23 @@ fun TriageScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp),
         ) {
-            StatusLine(state)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { StatusLine(state) }
+                if (current != null && current.feedId > 0) {
+                    TextButton(onClick = { confirm = true }) { Text("Unsubscribe") }
+                }
+            }
+            if (state.pendingChanges > 0) {
+                val error = state.syncError
+                Text(
+                    text = if (error == null) "Syncing ${state.pendingChanges}…"
+                        else "${state.pendingChanges} pending · Retrying automatically · $error",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (error == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Spacer(Modifier.height(8.dp))
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -123,7 +167,8 @@ fun TriageScreen(
             }
 
             ActionRow(
-                enabled = state.queue.isNotEmpty(),
+                enabled = current != null,
+                reviewing = state.source == Source.Starred,
                 onRead = { controller.request(Decision.MarkRead) },
                 onOpen = { controller.request(Decision.Open) },
                 onStar = { controller.request(Decision.Star) },
@@ -156,7 +201,7 @@ private fun StatusLine(state: UiState) {
         if (state.processedCount > 0) {
             append("  ·  ")
             append(state.processedCount)
-            append(" triaged")
+            append(if (state.source == Source.Starred) " reviewed" else " triaged")
             if (state.starredCount > 0) {
                 append(", ")
                 append(state.starredCount)
@@ -184,6 +229,7 @@ private fun EmptyPile(state: UiState, onReload: () -> Unit, onOpenPicker: () -> 
         Text(
             when {
                 failed -> "Couldn't load articles"
+                state.pendingChanges > 0 -> "Changes pending"
                 state.processedCount > 0 -> "All caught up!"
                 else -> "Nothing to triage"
             },
@@ -197,6 +243,7 @@ private fun EmptyPile(state: UiState, onReload: () -> Unit, onOpenPicker: () -> 
                 failed -> state.loadError.orEmpty()
                 state.processedCount > 0 ->
                     "You went through ${state.processedCount} article${if (state.processedCount == 1) "" else "s"} in “${state.source.title}”."
+                state.source == Source.Starred -> "There are no starred articles."
                 else -> "There are no unread articles in “${state.source.title}”."
             },
             style = MaterialTheme.typography.bodyLarge,
@@ -214,6 +261,7 @@ private fun EmptyPile(state: UiState, onReload: () -> Unit, onOpenPicker: () -> 
 @Composable
 private fun ActionRow(
     enabled: Boolean,
+    reviewing: Boolean,
     onRead: () -> Unit,
     onOpen: () -> Unit,
     onStar: () -> Unit,
@@ -237,11 +285,11 @@ private fun ActionRow(
             small = true,
         ) { Icon(Icons.Outlined.OpenInNew, contentDescription = "Open in browser", modifier = Modifier.size(22.dp)) }
         ActionButton(
-            label = "Star",
+            label = if (reviewing) "Keep" else "Star",
             onClick = onStar,
             enabled = enabled,
             tint = TriageColors.Star,
-        ) { Icon(Icons.Filled.Star, contentDescription = "Star for later", modifier = Modifier.size(28.dp)) }
+        ) { Icon(Icons.Filled.Star, contentDescription = if (reviewing) "Keep starred" else "Star for later", modifier = Modifier.size(28.dp)) }
     }
 }
 

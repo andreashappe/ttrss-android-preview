@@ -106,10 +106,10 @@ class TtRssApi(private val settings: ServerSettings) {
     }
 
     /**
-     * Fetches unread headlines for [source], newest first.
-     * @param skip number of (still unread) headlines to skip for paging.
+     * Fetches headlines for [source], newest first.
+     * @param skip number of matching headlines to skip for paging.
      */
-    suspend fun getUnreadHeadlines(source: Source, limit: Int = 50, skip: Int = 0): List<Article> =
+    suspend fun getHeadlines(source: Source, limit: Int = 50, skip: Int = 0): List<Article> =
         authed { sid ->
             val arr = rawCall(
                 buildJsonObject {
@@ -119,7 +119,7 @@ class TtRssApi(private val settings: ServerSettings) {
                     put("is_cat", source.isCat)
                     put("limit", limit.coerceIn(1, 200))
                     put("skip", skip)
-                    put("view_mode", "unread")
+                    put("view_mode", if (source == Source.Starred) "all_articles" else "unread")
                     put("order_by", "feed_dates")
                     put("show_excerpt", true)
                     put("excerpt_length", 400)
@@ -130,6 +130,20 @@ class TtRssApi(private val settings: ServerSettings) {
             ).asArray()
             arr.mapNotNull { el -> (el as? JsonObject)?.let(::parseArticle) }
         }
+
+    suspend fun unsubscribeFeed(feedId: Long) {
+        require(feedId > 0)
+        authed { sid ->
+            val result = rawCall(buildJsonObject {
+                put("op", "unsubscribeFeed")
+                put("sid", sid)
+                put("feed_id", feedId)
+            })
+            if ((result as? JsonObject)?.string("status") != "OK") {
+                throw TtRssException("The server did not confirm the unsubscribe request.")
+            }
+        }
+    }
 
     suspend fun setStarred(articleIds: Collection<Long>, starred: Boolean) =
         updateArticle(articleIds, field = 0, mode = if (starred) 1 else 0)
@@ -151,16 +165,37 @@ class TtRssApi(private val settings: ServerSettings) {
      */
     private suspend fun updateArticle(articleIds: Collection<Long>, field: Int, mode: Int) {
         if (articleIds.isEmpty()) return
+        val ids = articleIds.toSet()
+        val csv = ids.joinToString(",")
         authed { sid ->
-            rawCall(
+            val result = rawCall(
                 buildJsonObject {
                     put("op", "updateArticle")
                     put("sid", sid)
-                    put("article_ids", articleIds.joinToString(","))
-                    put("mode", mode)
-                    put("field", field)
+                    put("article_ids", csv)
+                    // Older tt-rss releases can interpret numeric zero as missing.
+                    put("mode", mode.toString())
+                    put("field", field.toString())
                 }
-            )
+            ) as? JsonObject
+            val flag = if (field == 0) "marked" else "unread"
+            if (result?.string("status") != "OK" || result.containsKey("error")) {
+                throw TtRssException("tt-rss did not confirm the $flag update.")
+            }
+            if (result.long("updated") != ids.size.toLong()) {
+                // A retry can report zero changes if the first request already succeeded.
+                val articles = rawCall(buildJsonObject {
+                    put("op", "getArticle")
+                    put("sid", sid)
+                    put("article_id", csv)
+                }).asArray()
+                val confirmed = articles.filterIsInstance<JsonObject>()
+                    .filter { it.bool(flag) == (mode == 1) }
+                    .mapNotNull { it.long("id") }.toSet()
+                if (!confirmed.containsAll(ids)) {
+                    throw TtRssException("Could not verify the $flag update on tt-rss.")
+                }
+            }
         }
     }
 

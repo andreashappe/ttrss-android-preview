@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.ttriage.data.Article
+import app.ttriage.data.ArticleChange
+import app.ttriage.data.ArticleSync
+import app.ttriage.data.dataStore
 import app.ttriage.data.Prefs
 import app.ttriage.data.PrefsRepository
 import app.ttriage.data.ServerSettings
@@ -11,10 +14,11 @@ import app.ttriage.data.Source
 import app.ttriage.data.TtRssApi
 import app.ttriage.data.TtRssException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,7 +32,15 @@ import kotlinx.coroutines.launch
 enum class Screen { Loading, Settings, Triage }
 
 /** What a swipe does to an article. */
-enum class Decision { Star, MarkRead, Open }
+enum class Decision {
+    Star, MarkRead, Open;
+
+    internal fun change(article: Article, undo: Boolean = false) = ArticleChange(
+        articleId = article.id,
+        unread = undo && article.unread,
+        starred = if (this == Star) !undo || article.starred else null,
+    )
+}
 
 data class UiState(
     val screen: Screen = Screen.Loading,
@@ -37,7 +49,10 @@ data class UiState(
     /** Unprocessed articles; the first element is the card on top. */
     val queue: List<Article> = emptyList(),
     val loading: Boolean = false,
-    /** True once the server has no more unread articles for the current source. */
+    val pendingChanges: Int = 0,
+    val syncError: String? = null,
+    val unsubscribing: Boolean = false,
+    /** True once the server has no more matching articles for the current source. */
     val exhausted: Boolean = false,
     /** Set when the last headline fetch failed (shown instead of "all caught up"). */
     val loadError: String? = null,
@@ -68,6 +83,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var api: TtRssApi? = null
+    private var sourcesJob: Job? = null
+    private var starredOffset = 0
     private var loadJob: Job? = null
 
     /** Ids already shown for the current source, so paging never shows a card twice. */
@@ -75,18 +92,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Extra offset added to `skip` when the server returned only already-seen items. */
     private var extraSkip = 0
 
-    private data class Done(val article: Article, val decision: Decision)
+    private class Done(val article: Article, val decision: Decision) {
+        val change = decision.change(article)
+        val addedStar = decision == Decision.Star && !article.starred
+    }
     private val history = ArrayDeque<Done>()
-
-    /** A server write belonging to one decision; on final failure the article is put back on the pile. */
-    private class ServerOp(val done: Done?, val run: suspend () -> Unit)
-
-    /** Server writes are serialised through this channel so they happen in swipe order. */
-    private val serverOps = Channel<ServerOp>(Channel.UNLIMITED)
+    private lateinit var sync: ArticleSync
+    private var countJob: Job? = null
+    private var saving: Job? = null
+    private val syncRequests = Channel<ArticleSync>(Channel.CONFLATED)
 
     init {
         viewModelScope.launch {
-            for (op in serverOps) runWithRetry(op)
+            for (target in syncRequests) flush(target)
         }
         viewModelScope.launch {
             val prefs = try { prefsRepo.prefs.first() } catch (e: Exception) {
@@ -105,47 +123,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Runs a server write, retrying transient failures (network, HTTP 5xx) with backoff.
-     * If it still fails, the decision is rolled back locally so the article is not lost.
-     */
-    private suspend fun runWithRetry(op: ServerOp) {
-        var attempt = 0
-        while (true) {
+    // Serialize local persistence separately so slow requests never delay saving later swipes.
+    private fun enqueue(change: ArticleChange) {
+        val target = sync
+        val previous = saving
+        saving = viewModelScope.launch {
             try {
-                op.run()
-                return
+                withContext(NonCancellable) {
+                    previous?.join()
+                    target.enqueue(change)
+                    target.scheduleRetry(getApplication())
+                }
+                syncRequests.trySend(target)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val transient = e is TtRssException &&
-                    (e.code == "NETWORK" || e.code?.startsWith("HTTP_5") == true)
-                attempt++
-                if (transient && attempt < RETRY_DELAYS_MS.size + 1) {
-                    delay(RETRY_DELAYS_MS[attempt - 1])
-                    continue
+                if (target === sync) {
+                    _events.tryEmit(UiEvent.Toast("Couldn’t save change: ${e.message}", isError = true))
+                    reload()
                 }
-                val done = op.done
-                if (done != null) putBack(done)
-                val what = if (done != null) " — card put back on the pile" else ""
-                _events.tryEmit(UiEvent.Toast((e.message ?: "Server error") + what, isError = true))
-                return
             }
         }
     }
 
-    /** Reverts a decision locally after its server write failed for good. */
-    private fun putBack(done: Done) {
-        history.remove(done)
-        _state.update {
-            val alreadyThere = it.queue.any { a -> a.id == done.article.id }
-            it.copy(
-                queue = if (alreadyThere) it.queue else listOf(done.article) + it.queue,
-                processedCount = (it.processedCount - 1).coerceAtLeast(0),
-                starredCount = (it.starredCount - if (done.decision == Decision.Star) 1 else 0).coerceAtLeast(0),
-                canUndo = history.isNotEmpty(),
-            )
+    private suspend fun flush(target: ArticleSync): Boolean {
+        return try {
+            target.flush { token ->
+                val latest = history.lastOrNull()
+                if (target === sync && latest?.change?.token == token) {
+                    val message = when (latest.decision) {
+                        Decision.Star -> if (latest.addedStar) "Starred for later" else "Kept starred"
+                        Decision.MarkRead -> "Marked as read"
+                        Decision.Open -> "Opened and marked as read"
+                    }
+                    _events.tryEmit(UiEvent.Toast(message, undoable = true))
+                }
+            }
+            if (target === sync) _state.update { it.copy(syncError = null) }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (target === sync) {
+                _state.update { it.copy(syncError = e.message ?: "Sync failed") }
+            }
+            false
         }
+    }
+
+    private suspend fun syncBeforeFetch() {
+        val target = sync
+        saving?.join()
+        flush(target)
     }
 
     // ------------------------------------------------------------------ settings
@@ -185,7 +214,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun connect(server: ServerSettings, restoreSourceKey: String, preAuthed: TtRssApi? = null) {
-        api = preAuthed ?: TtRssApi(server)
+        loadJob?.cancel()
+        val client = preAuthed ?: TtRssApi(server)
+        api = client
+        sync = ArticleSync(getApplication<Application>().dataStore, server, client)
+        countJob?.cancel()
+        countJob = viewModelScope.launch {
+            val target = sync
+            if (target.count.first() > 0) target.scheduleRetry(getApplication())
+            target.count.collect { count ->
+                _state.update { it.copy(pendingChanges = count, syncError = if (count == 0) null else it.syncError) }
+            }
+        }
         history.clear()
         _state.update {
             it.copy(
@@ -200,9 +240,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshSources(thenRestore: String? = null) {
         val api = api ?: return
-        viewModelScope.launch {
+        sourcesJob?.cancel()
+        sourcesJob = viewModelScope.launch {
             _state.update { it.copy(sourcesLoading = true) }
             try {
+                syncBeforeFetch()
                 val cats = api.getCategories(unreadOnly = true)
                 val feeds = api.getFeeds(unreadOnly = true)
                 _state.update { it.copy(categories = cats, feeds = feeds, sourcesLoading = false) }
@@ -214,13 +256,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (e is CancellationException) throw e
                 _state.update { it.copy(sourcesLoading = false) }
                 _events.tryEmit(UiEvent.Toast(e.message ?: "Could not load feeds", isError = true))
-                if (thenRestore != null) selectSource(Source.All, persist = false)
+                if (thenRestore != null) selectSource(resolveSourceKey(thenRestore, emptyList(), emptyList()), persist = false)
             }
         }
     }
 
     private fun resolveSourceKey(key: String, cats: List<Source.Category>, feeds: List<Source.Feed>): Source {
         return when {
+            key == "starred" -> Source.Starred
             key == "fresh" -> Source.Fresh
             key.startsWith("cat:") -> cats.firstOrNull { it.id == key.removePrefix("cat:").toLongOrNull() } ?: Source.All
             key.startsWith("feed:") -> feeds.firstOrNull { it.id == key.removePrefix("feed:").toLongOrNull() } ?: Source.All
@@ -236,6 +279,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun selectSource(source: Source, persist: Boolean = true) {
         loadJob?.cancel()
         seenIds.clear()
+        starredOffset = 0
         extraSkip = 0
         history.clear()
         _state.update {
@@ -254,6 +298,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshSources()
     }
 
+    fun unsubscribe(article: Article) {
+        val api = api ?: return
+        val s = _state.value
+        if (s.unsubscribing || article.feedId <= 0 || s.queue.firstOrNull() !== article) return
+        _state.update { it.copy(unsubscribing = true) }
+        // Run after pending decisions. Never automatically retry a destructive operation.
+        viewModelScope.launch {
+            try {
+                saving?.join()
+                if (!flush(sync)) throw TtRssException("Sync pending changes first.")
+                api.unsubscribeFeed(article.feedId)
+                if (api !== this@AppViewModel.api) return@launch
+                loadJob?.cancel()
+                history.removeAll { it.article.feedId == article.feedId }
+                _state.update { state ->
+                    state.copy(
+                        feeds = state.feeds.filterNot { it.id == article.feedId },
+                        queue = state.queue.filterNot { it.feedId == article.feedId },
+                        loading = false, canUndo = history.isNotEmpty(),
+                    )
+                }
+                // The server may have archived or removed stars. Rescan and skip seen IDs.
+                starredOffset = 0
+                extraSkip = 0
+                val source = _state.value.source
+                if (source is Source.Feed && source.id == article.feedId) selectSource(Source.All)
+                else maybePrefetch()
+                refreshSources()
+                val name = article.feedTitle.ifBlank { "feed #${article.feedId}" }
+                _events.tryEmit(UiEvent.Toast("Unsubscribed from $name"))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _events.tryEmit(UiEvent.Toast("Couldn’t unsubscribe: ${e.message}", isError = true))
+            } finally {
+                _state.update { it.copy(unsubscribing = false) }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ headlines
 
     private fun loadMore() {
@@ -263,17 +346,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         loadJob = viewModelScope.launch {
             _state.update { it.copy(loading = true, loadError = null) }
             try {
+                val starred = s.source == Source.Starred
+                // Reload and source changes must see all preceding swipes and undos.
+                if (seenIds.isEmpty()) syncBeforeFetch()
                 var fresh: List<Article> = emptyList()
                 var exhausted = false
                 var attempts = 0
-                while (fresh.isEmpty() && !exhausted && attempts < 4) {
+                while (fresh.isEmpty() && !exhausted && (starred || attempts < 4)) {
                     attempts++
-                    val skip = _state.value.queue.size + extraSkip
-                    val page = api.getUnreadHeadlines(_state.value.source, limit = PAGE_SIZE, skip = skip)
+                    val skip = if (starred) starredOffset else _state.value.queue.size + extraSkip
+                    val page = api.getHeadlines(s.source, limit = PAGE_SIZE, skip = skip)
+                    // Read articles remain in the starred feed after review.
                     fresh = page.filter { seenIds.add(it.id) }
+                    if (starred) {
+                        if (fresh.isEmpty() && page.size == PAGE_SIZE && starredOffset >= seenIds.size) {
+                            throw TtRssException("The server repeated a page of starred articles.")
+                        }
+                        starredOffset += page.size
+                    }
                     if (fresh.isNotEmpty()) extraSkip = 0
                     if (page.size < PAGE_SIZE) exhausted = true
-                    else if (fresh.isEmpty()) extraSkip += page.size
+                    else if (!starred && fresh.isEmpty()) extraSkip += page.size
                 }
                 _state.update { it.copy(queue = it.queue + fresh, exhausted = exhausted, loading = false) }
             } catch (e: Exception) {
@@ -300,8 +393,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun decide(articleId: Long, decision: Decision): Boolean {
         val s = _state.value
+        if (s.unsubscribing) return false
         val article = s.queue.firstOrNull()?.takeIf { it.id == articleId } ?: return false
-        val api = api ?: return false
+        if (api == null) return false
         val marksRead = decision != Decision.Open || s.prefs.openAlsoMarksRead
 
         if (decision == Decision.Open) {
@@ -317,23 +411,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 queue = it.queue.drop(1),
                 processedCount = it.processedCount + 1,
-                starredCount = it.starredCount + if (decision == Decision.Star) 1 else 0,
+                starredCount = it.starredCount + if (done.addedStar) 1 else 0,
                 canUndo = true,
             )
         }
-        serverOps.trySend(ServerOp(done) {
-            when (decision) {
-                Decision.Star -> {
-                    api.setStarred(listOf(article.id), true)
-                    api.setUnread(listOf(article.id), false)
-                }
-                Decision.MarkRead, Decision.Open -> api.setUnread(listOf(article.id), false)
-            }
-        })
+        enqueue(done.change)
         val label = when (decision) {
-            Decision.Star -> "Starred for later"
-            Decision.MarkRead -> "Marked as read"
-            Decision.Open -> "Opened and marked as read"
+            Decision.Star -> "Saving star…"
+            Decision.MarkRead, Decision.Open -> "Marking as read…"
         }
         _events.tryEmit(UiEvent.Toast(label, undoable = true))
         maybePrefetch()
@@ -341,21 +426,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun undo() {
-        val api = api ?: return
+        if (_state.value.unsubscribing) return
+        if (api == null) return
         val last = history.removeLastOrNull() ?: return
         seenIds.add(last.article.id) // paging must not hand us this card a second time
         _state.update {
             it.copy(
                 queue = listOf(last.article) + it.queue,
                 processedCount = (it.processedCount - 1).coerceAtLeast(0),
-                starredCount = (it.starredCount - if (last.decision == Decision.Star) 1 else 0).coerceAtLeast(0),
+                starredCount = (it.starredCount - if (last.addedStar) 1 else 0).coerceAtLeast(0),
                 canUndo = history.isNotEmpty(),
             )
         }
-        serverOps.trySend(ServerOp(null) {
-            if (last.decision == Decision.Star) api.setStarred(listOf(last.article.id), false)
-            api.setUnread(listOf(last.article.id), true)
-        })
+        enqueue(last.decision.change(last.article, undo = true))
         // Replaces the previous decision's snackbar so its stale "Undo" cannot undo something else.
         _events.tryEmit(UiEvent.Toast("Undone"))
     }
@@ -364,6 +447,5 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val PAGE_SIZE = 40
         private const val PREFETCH_THRESHOLD = 8
         private const val MAX_UNDO = 50
-        private val RETRY_DELAYS_MS = longArrayOf(1_000, 3_000, 9_000)
     }
 }
